@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from time import perf_counter
 
@@ -70,6 +71,112 @@ class CaptioningThread(QThread):
         self.is_error = False
         self.is_canceled = False
 
+    def get_caption_for_image(self, server: LlamaCppServer,
+                              image_index: QModelIndex,
+                              ) -> tuple[Image, str, str | None, float]:
+        """
+        Generate the caption for one image. This runs on the captioning thread
+        itself, or on a worker thread when several requests are sent in
+        parallel. The llama-server batches concurrent requests, which keeps the
+        GPU busy while one request is waiting for its next token.
+        """
+        image: Image = self.image_list_model.data(image_index,
+                                                  Qt.ItemDataRole.UserRole)
+        image_prompt = server.get_image_prompt(image)
+        start_time = perf_counter()
+        caption, console_output_caption = server.generate_caption(
+            image, image_prompt)
+        duration = perf_counter() - start_time
+        return image, caption, console_output_caption, duration
+
+    def apply_caption(self, image_index: QModelIndex, image: Image,
+                      caption: str,
+                      console_output_caption: str | None, duration: float,
+                      caption_position: CaptionPosition):
+        """Add a generated caption to the tags of its image and report it."""
+        tags = add_caption_to_tags(image.tags, caption, caption_position)
+        self.caption_generated.emit(image_index, caption, tags)
+        if console_output_caption is None:
+            console_output_caption = caption
+        print(f'{image.path.name} ({duration:.1f} s):\n'
+              f'{console_output_caption}')
+
+    def caption_images_sequentially(self, server: LlamaCppServer,
+                                    are_multiple_images_selected: bool,
+                                    caption_position: CaptionPosition):
+        for i, image_index in enumerate(self.selected_image_indices):
+            if self.is_canceled:
+                print('Canceled captioning.')
+                return
+            try:
+                image, caption, console_output_caption, duration = (
+                    self.get_caption_for_image(server, image_index))
+            except UnidentifiedImageError:
+                skipped_image: Image = self.image_list_model.data(
+                    image_index, Qt.ItemDataRole.UserRole)
+                print(f'Skipping {skipped_image.path.name} because its file '
+                      'format is not supported or it is a corrupted image.')
+                continue
+            self.apply_caption(image_index, image, caption,
+                               console_output_caption, duration,
+                               caption_position)
+            if are_multiple_images_selected:
+                self.progress_bar_update_requested.emit(i + 1)
+            if i == 0 and not are_multiple_images_selected:
+                self.clear_console_text_edit_requested.emit()
+
+    def caption_images_in_parallel(self, server: LlamaCppServer,
+                                   are_multiple_images_selected: bool,
+                                   caption_position: CaptionPosition):
+        """
+        Caption several images at once. llama-server handles the requests with
+        continuous batching, so the GPU throughput is shared between them
+        instead of being limited by the latency of a single sequence.
+        """
+        parallel_request_count = min(server.parallel_requests,
+                                     len(self.selected_image_indices))
+        if parallel_request_count > 1:
+            print(f'Sending {parallel_request_count} captioning requests in '
+                  f'parallel.')
+        executor = ThreadPoolExecutor(max_workers=parallel_request_count)
+        completed_image_count = 0
+        try:
+            futures = {
+                executor.submit(self.get_caption_for_image, server,
+                                image_index): image_index
+                for image_index in self.selected_image_indices
+            }
+            for future in as_completed(futures):
+                image_index = futures[future]
+                if self.is_canceled:
+                    print('Canceled captioning.')
+                    return
+                try:
+                    image, caption, console_output_caption, duration = (
+                        future.result())
+                except UnidentifiedImageError:
+                    skipped_image: Image = self.image_list_model.data(
+                        image_index, Qt.ItemDataRole.UserRole)
+                    print(f'Skipping {skipped_image.path.name} because its '
+                          'file format is not supported or it is a corrupted '
+                          'image.')
+                    completed_image_count += 1
+                    if are_multiple_images_selected:
+                        self.progress_bar_update_requested.emit(
+                            completed_image_count)
+                    continue
+                self.apply_caption(image_index, image, caption,
+                                   console_output_caption, duration,
+                                   caption_position)
+                completed_image_count += 1
+                if are_multiple_images_selected:
+                    self.progress_bar_update_requested.emit(
+                        completed_image_count)
+        finally:
+            # Do not wait for requests that are still in flight, so that
+            # canceling captioning is not blocked by them.
+            executor.shutdown(wait=False, cancel_futures=True)
+
     def run_captioning(self):
         server = LlamaCppServer(
             self.caption_settings, should_cancel=lambda: self.is_canceled)
@@ -95,34 +202,14 @@ class CaptioningThread(QThread):
                 are_multiple_images_selected, captioning_start_datetime)
             print(captioning_message)
             caption_position = self.caption_settings['caption_position']
-            for i, image_index in enumerate(self.selected_image_indices):
-                start_time = perf_counter()
-                if self.is_canceled:
-                    print('Canceled captioning.')
-                    return
-                image: Image = self.image_list_model.data(
-                    image_index, Qt.ItemDataRole.UserRole)
-                image_prompt = server.get_image_prompt(image)
-                try:
-                    caption, console_output_caption = server.generate_caption(
-                        image, image_prompt)
-                except UnidentifiedImageError:
-                    print(f'Skipping {image.path.name} because its file '
-                          'format is not supported or it is a corrupted '
-                          'image.')
-                    continue
-                tags = add_caption_to_tags(image.tags, caption,
-                                           caption_position)
-                self.caption_generated.emit(image_index, caption, tags)
-                if are_multiple_images_selected:
-                    self.progress_bar_update_requested.emit(i + 1)
-                if i == 0 and not are_multiple_images_selected:
-                    self.clear_console_text_edit_requested.emit()
-                if console_output_caption is None:
-                    console_output_caption = caption
-                print(f'{image.path.name} '
-                      f'({perf_counter() - start_time:.1f} s):\n'
-                      f'{console_output_caption}')
+            if server.parallel_requests > 1 and are_multiple_images_selected:
+                self.caption_images_in_parallel(
+                    server, are_multiple_images_selected, caption_position)
+            else:
+                self.caption_images_sequentially(
+                    server, are_multiple_images_selected, caption_position)
+            if self.is_canceled:
+                return
             if are_multiple_images_selected:
                 captioning_end_datetime = datetime.now()
                 total_captioning_duration = ((captioning_end_datetime

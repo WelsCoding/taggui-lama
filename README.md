@@ -18,6 +18,14 @@ install of [llama.cpp](https://github.com/ggml-org/llama.cpp):
   `mmproj` file).
 - TagGUI passes the correct chat template to `llama-server` for the selected
   model family, and supports thinking/reasoning control where applicable.
+- TagGUI reads the GGUF metadata of the selected model and multimodal
+  projector and tunes `llama-server` for it automatically: speculative
+  decoding, the Mixture-of-Experts expert cache, the vision token budget,
+  parallel slots and more. See
+  [Automatic server tuning](#automatic-server-tuning).
+- The `llama-server` process is reachable from the local machine only and
+  refuses cross-origin browser requests. See
+  [Security](#security).
 - Models that llama.cpp does not support (such as the WD Tagger family) are
   no longer supported by this fork.
 
@@ -31,6 +39,9 @@ The setup is targeted at Linux with a CUDA-capable NVIDIA GPU.
 - Tag autocomplete based on your own most-used tags
 - Integrated token counter (for Stable Diffusion)
 - Automatic caption generation using local GGUF vision models via llama.cpp
+- Automatic tuning of the llama.cpp server for the selected model, including
+  speculative decoding and the MoE expert cache
+- Optional parallel captioning of multiple images (batched by `llama-server`)
 - Batch tag operations for renaming, deleting, and sorting tags
 - Advanced image list filtering
 
@@ -50,8 +61,13 @@ The setup is targeted at Linux with a CUDA-capable NVIDIA GPU.
 
   The binary is then located at
   `/path/to/llama.cpp/build/bin/llama-server`.
-  A recent build is recommended so that all chat templates and the reasoning
-  flags (`--reasoning`, `--reasoning-effort`) are available.
+  A recent build is recommended: TagGUI probes the `--help` output of the
+  binary once per run and only uses the options that it understands, so older
+  builds keep working, but the newest optimizations (speculative decoding via
+  `--spec-type`, the MoE expert cache via `--moe-cache-mib`, the vision token
+  budget via `--image-max-tokens`, parallel slots and the CORS options) need a
+  recent build. TagGUI has been developed against llama.cpp commit
+  `3cadf644`.
 
 - A GGUF vision model and its multimodal projector (`mmproj`) GGUF file, for
   example from
@@ -81,6 +97,20 @@ cd taggui-lama
 
 Alternatively, install the dependencies in `requirements.txt` manually into a
 virtual environment and run `taggui/run_gui.py` with it.
+
+## Development
+
+The unit tests cover the GGUF metadata reader, the detection of the
+`llama-server` options, the automatic tuning and the command line that is built
+for the server. They do not need a GPU, a model file or a running
+`llama-server`:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+The tests that import the server module are skipped when PySide6 is not
+installed.
 
 ## Usage
 
@@ -135,6 +165,86 @@ default settings, `llama-server` loads as much of the model as possible into
 VRAM and offloads the remainder to system RAM (this requires a recent
 llama.cpp build, where the automatic memory fitting via `--fit` is enabled by
 default).
+
+### Automatic server tuning
+
+Before `llama-server` is started, TagGUI reads the header of the selected model
+and projector GGUF files. That header is small (a few milliseconds to parse,
+the model weights are never read) and contains everything the tuning needs:
+
+- the architecture (for example `qwen3vl`),
+- the number of layers, the trained context size and the quantization,
+- the number of experts, which identifies Mixture-of-Experts (MoE) models,
+- `nextn` tensors, which are the built-in multi token prediction (MTP) heads
+  that enable self-speculative decoding,
+- the vision parameters of the projector, including how many tokens an image
+  may use at most.
+
+The detected properties are shown in the `Detected model` field of the
+Auto-Captioner. Together with the free VRAM (read via `nvidia-smi`) and the
+options that the installed binary supports, TagGUI then builds the
+`llama-server` command line. Every decision is printed to the Auto-Captioner
+console, prefixed with `Auto-tuning:`, so it is always visible which options
+were used and why.
+
+- **Speculative decoding** (`--spec-type`): if the model contains MTP heads,
+  llama.cpp can draft the next tokens with those heads and verify them with the
+  full model, which is faster without changing the output. This needs no second
+  model. A separate draft model can be selected for models without MTP heads.
+  The n-gram modes (`ngram-mod`, `ngram-map-k4v`, ...) need no model at all and
+  draft from repeated token sequences, which suits comma separated tag lists.
+- **MoE expert cache** (`--moe-cache-mib`): when a Mixture-of-Experts model is
+  larger than the VRAM, llama.cpp keeps the expert weights in system RAM and
+  uploads the experts that a token needs. The expert cache keeps the most
+  recently used experts in VRAM so that they do not have to be transferred
+  again for every token. TagGUI enables a small cache (512 MiB) automatically
+  when the model does not fit; the size can be set in the advanced settings.
+  `--moe-cache-cpu-share` can compute part of the cache misses on the CPU
+  instead of uploading them, which helps on slow PCIe connections.
+- **Vision token budget** (`--image-max-tokens`): models with dynamic
+  resolution can spend thousands of tokens on a single image, and all of those
+  tokens have to be processed before the first caption token appears. Capping
+  the budget is usually the largest single speedup for captioning. The physical
+  batch size (`--ubatch-size`) is raised accordingly, because llama-server caps
+  the image budget to half of the batch size for models that need non-causal
+  attention on the image.
+- **Context size** (`--ctx-size`, `--fit-ctx`): with the default of `0`
+  (automatic) the context is not forced; llama.cpp picks a context that fits
+  into the VRAM and keeps at least 8192 tokens (`--fit-ctx`) so that images and
+  prompts are not truncated.
+- **Parallel slots** (`--parallel`): caption several images at once. The
+  requests are batched by `llama-server`, which keeps the GPU busy and improves
+  the throughput per image. Every parallel request needs its own KV cache.
+- **KV cache type** (`--cache-type-k`/`--cache-type-v`), **Flash Attention**
+  (`--flash-attn`) and the **reasoning token budget** (`--reasoning-budget`) can
+  be set explicitly in the advanced settings.
+
+The tuning can be switched off with `Auto-tune for the selected model` in the
+advanced settings. All optimizations are then only used when they are selected
+explicitly.
+
+### Security
+
+TagGUI never exposes the `llama-server` process to the network:
+
+- the server is bound to the loopback interface (`--host 127.0.0.1`),
+- the built-in web interface is disabled (`--no-webui`),
+- CORS is restricted to same-origin requests (`--cors-origins localhost`),
+  which means that no `Access-Control-Allow-Origin` header is sent and that
+  every cross-origin request is rejected. Requests without an `Origin` header,
+  which is what TagGUI sends, are still accepted. Before llama.cpp gained the
+  `--cors-*` options
+  ([PR #25655](https://github.com/ggml-org/llama.cpp/pull/25655)),
+  `llama-server` always allowed every origin, so any web page could send
+  requests to a locally running server,
+- credentials are not allowed (`--no-cors-credentials`),
+- the agent mode, the built-in tools and the MCP proxy are disabled
+  (`--no-agent`, `--no-ui-mcp-proxy`), so no web page can use the server to
+  read or write files.
+
+If the installed `llama-server` is too old to know an option, TagGUI leaves it
+out and prints a warning to the console. Rebuilding llama.cpp from a recent
+commit enables the full set of protections.
 
 ### Thinking / reasoning
 
@@ -209,14 +319,63 @@ its sampling parameters:
   or higher to pass an explicit `--n-gpu-layers` value instead; note that
   an explicit value disables the automatic fitting and can lead to CUDA
   out-of-memory errors if it is set too high.
-- `Context size (tokens)`: Passed as `--ctx-size`. Vision models consume a
-  lot of context per image, so this should not be too small.
+- `Context size (tokens)`: Passed as `--ctx-size`. `0` (automatic) takes the
+  context from the model and lets llama.cpp shrink it only as far as the free
+  VRAM requires; vision models consume a lot of context per image, so a very
+  small value can truncate the image tokens.
 - `Server port (0 = automatic)`: The port `llama-server` listens on
   (localhost only). `0` picks a free port automatically.
 - `Server startup timeout (s)`: How long to wait for the model to load.
 - `Per-image timeout (s)`: How long a single captioning request may take.
 - `Additional server arguments`: Extra command-line arguments appended to the
-  `llama-server` invocation, for example `--flash-attn on`.
+  `llama-server` invocation, for example `--flash-attn on`. They are added
+  last, so they override the automatically chosen values.
+
+The remaining advanced settings control the automatic tuning:
+
+- `Auto-tune for the selected model`: Detect the model properties and choose
+  the server arguments automatically. Turning this off leaves all
+  optimizations to the settings below.
+- `Flash Attention`: `--flash-attn on|off`. `Auto (server default)` lets
+  llama.cpp decide, which enables Flash Attention when the backend supports it.
+- `KV cache type`: `--cache-type-k`/`--cache-type-v`. `Q8_0` halves the VRAM
+  needed by the KV cache compared to `F16`, which leaves room for more GPU
+  layers or a larger context. It requires Flash Attention and slightly changes
+  the output.
+- `Reasoning token budget (-1 = unlimited)`: `--reasoning-budget`. Limits the
+  thinking phase of reasoning models; `0` ends thinking immediately. The
+  reasoning trace is not part of the caption, so limiting it only saves time.
+- `Speculative decoding`: Which kind of speculative decoding to use. `Auto`
+  uses the MTP heads of the model if it has any, and the selected draft model
+  otherwise. `N-gram self-speculation` needs no second model. All modes
+  produce the same output as normal decoding, they only generate faster.
+- `Draft model (GGUF)`: A small model with the same tokenizer as the target
+  model, passed as `--spec-draft-model`. For example a 0.6B Qwen3 model for a
+  Qwen3-VL model.
+- `Draft tokens (0 = server default)`: `--spec-draft-n-max` (or
+  `--spec-ngram-mod-n-max` for the n-gram modes). How many tokens are drafted
+  per step.
+- `Expert weight placement`: `--cpu-moe` (all experts in system RAM) or
+  `--n-cpu-moe N` (experts of the first N layers in system RAM) for
+  Mixture-of-Experts models. `Auto` leaves the placement to the memory fitting
+  of llama.cpp, which is a good default.
+- `Layers with experts in RAM`: The N for `--n-cpu-moe`.
+- `Expert GPU cache in MiB (-1 = auto)`: `--moe-cache-mib`. VRAM that is used
+  as a cache for the experts that stay in system RAM. `-1` enables a small
+  cache automatically when a MoE model does not fit into the VRAM, `0`
+  disables it.
+- `Expert cache CPU share`: `--moe-cache-cpu-share`. The share of the cache
+  misses that the CPU computes instead of uploading them to the GPU.
+- `Max tokens per image (0 = model default)`: `--image-max-tokens`. The most
+  effective speedup for captioning with models that use dynamic resolution;
+  512 to 1024 tokens per image are usually enough for tags and short captions.
+- `Physical batch size (0 = server default)`: `--ubatch-size`. llama-server
+  caps the image token budget to half of this value for models that need
+  non-causal attention on the image, so the batch size has to be large enough
+  for the image budget.
+- `Parallel captioning requests`: `--parallel`. How many images are captioned
+  at the same time. `llama-server` batches the requests, which improves the
+  throughput per image, but every parallel request needs its own KV cache.
 
 ## Advanced Image List Filtering
 

@@ -26,7 +26,18 @@ from pathlib import Path
 from PIL import Image as PilImage
 from PIL.ImageOps import exif_transpose
 
+from auto_captioning.auto_tuning import (ModelInfo, OptimizationPlan,
+                                        OptimizationSettings, ProjectorInfo,
+                                        build_optimization_plan,
+                                        detect_gpu_memory, detect_model_info,
+                                        detect_projector_info,
+                                        get_detected_environment_summary,
+                                        get_security_arguments,
+                                        reset_gpu_memory_cache)
+from auto_captioning.llama_capabilities import (ServerCapabilities,
+                                               get_server_capabilities)
 from auto_captioning.model_families import get_chat_template
+from utils.enums import SpeculativeDecoding, ThinkingMode
 from utils.image import Image
 from utils.settings import get_tag_separator
 
@@ -129,11 +140,27 @@ class LlamaCppServer:
         self.generation_parameters = caption_settings['generation_parameters']
         server_parameters = caption_settings['server_parameters']
         self.gpu_layer_count = server_parameters['gpu_layers']
-        self.context_size = server_parameters['context_size']
+        self.context_size = int(server_parameters.get('context_size', 0))
         self.port_setting = server_parameters['port']
         self.startup_timeout = server_parameters['startup_timeout']
         self.generation_timeout = server_parameters['generation_timeout']
         self.additional_arguments = server_parameters['additional_arguments']
+        self.optimization_settings = (
+            OptimizationSettings.from_server_parameters(
+                {**server_parameters, 'context_size': self.context_size}))
+        # The thinking mode and the reasoning budget both control the thinking
+        # phase; a budget makes no sense when thinking is disabled.
+        if self.thinking_mode == ThinkingMode.DISABLED.value:
+            self.optimization_settings.reasoning_budget = -1
+        # Whether the user wants several images to be captioned at once. The
+        # captioning thread reads this to decide how many requests to send in
+        # parallel.
+        self.parallel_requests = self.optimization_settings.parallel_requests
+
+        self._capabilities: ServerCapabilities | None = None
+        self._model_info: ModelInfo | None = None
+        self._projector_info: ProjectorInfo | None = None
+        self._optimization_plan: OptimizationPlan | None = None
 
         self.process: subprocess.Popen | None = None
         self.output_reader_thread: threading.Thread | None = None
@@ -178,22 +205,84 @@ class LlamaCppServer:
                     f'found at {mmproj_path}.')
         if mmproj_path.suffix.lower() != '.gguf':
             return (f'The mmproj file {mmproj_path.name} is not a GGUF file.')
+        uses_draft_model = (self.optimization_settings.speculative_decoding
+                            in (SpeculativeDecoding.DRAFT_MODEL.value,
+                                SpeculativeDecoding.AUTO.value))
+        draft_model_path_string = (
+            self.optimization_settings.draft_model_path.strip())
+        if uses_draft_model and draft_model_path_string:
+            draft_model_path = Path(draft_model_path_string)
+            if not draft_model_path.is_file():
+                return (f'The draft model GGUF file for speculative decoding '
+                        f'was not found at {draft_model_path}.')
+            if draft_model_path.suffix.lower() != '.gguf':
+                return (f'The draft model {draft_model_path.name} is not a '
+                        f'GGUF file.')
         return None
 
+    @property
+    def capabilities(self) -> ServerCapabilities:
+        """
+        The options supported by the configured `llama-server` binary. The
+        binary is only probed once per application run.
+        """
+        if self._capabilities is None:
+            self._capabilities = get_server_capabilities(
+                self.binary_path.strip())
+        return self._capabilities
+
+    @property
+    def model_info(self) -> ModelInfo:
+        """The metadata of the selected model GGUF file."""
+        if self._model_info is None:
+            self._model_info = detect_model_info(self.model_path.strip())
+        return self._model_info
+
+    @property
+    def projector_info(self) -> ProjectorInfo:
+        """The metadata of the selected multimodal projector GGUF file."""
+        if self._projector_info is None:
+            self._projector_info = detect_projector_info(
+                self.mmproj_path.strip())
+        return self._projector_info
+
+    @property
+    def optimization_plan(self) -> OptimizationPlan:
+        """
+        The arguments that the automatic tuning derived from the model
+        metadata, the GPU memory and the settings.
+        """
+        if self._optimization_plan is None:
+            self._optimization_plan = build_optimization_plan(
+                self.optimization_settings, self.capabilities,
+                self.model_info, self.projector_info, detect_gpu_memory())
+        return self._optimization_plan
+
     def get_server_arguments(self) -> list[str]:
+        """
+        Build the `llama-server` command line. Options are only added if the
+        configured binary supports them, so that TagGUI works with llama.cpp
+        builds of different ages.
+        """
+        capabilities = self.capabilities
         arguments = [
             self.binary_path.strip(),
             '--model', self.model_path.strip(),
             '--mmproj', self.mmproj_path.strip(),
+            # Only listen on the loopback interface: TagGUI is the only
+            # client and the server must not be reachable from the network.
             '--host', '127.0.0.1',
             '--port', str(self.port),
-            # Disable the built-in web interface.
-            '--no-webui',
-            # Use the Jinja template engine so that the chat template stored
-            # in the GGUF metadata (or the one selected below) is applied.
-            '--jinja',
-            '--ctx-size', str(self.context_size),
         ]
+        # Restrict CORS to same-origin requests (see `get_security_arguments`)
+        # and disable the features that are not needed for captioning.
+        arguments += get_security_arguments(capabilities)
+        # Disable the built-in web interface.
+        if capabilities.supports('--no-webui'):
+            arguments.append('--no-webui')
+        # Use the Jinja template engine so that the chat template stored
+        # in the GGUF metadata (or the one selected below) is applied.
+        arguments.append('--jinja')
         # Only override the GPU layer count when the user explicitly requests
         # a fixed value. With -1 (automatic), `--n-gpu-layers` is left unset
         # so that recent llama-server builds can auto-fit the model: they
@@ -204,20 +293,42 @@ class LlamaCppServer:
         if self.gpu_layer_count >= 0:
             arguments += ['--n-gpu-layers', str(self.gpu_layer_count)]
         chat_template = get_chat_template(self.model_family)
-        if chat_template:
+        if chat_template and capabilities.supports('--chat-template'):
             arguments += ['--chat-template', chat_template]
         # Thinking / reasoning control (for models that support it).
-        if self.thinking_mode == 'Enabled':
-            arguments += ['--reasoning', 'on']
-        elif self.thinking_mode == 'Disabled':
-            arguments += ['--reasoning', 'off']
-        if (self.thinking_mode != 'Disabled'
-                and self.reasoning_effort != 'Model default'):
+        if capabilities.supports('--reasoning'):
+            if self.thinking_mode == ThinkingMode.ENABLED.value:
+                arguments += ['--reasoning', 'on']
+            elif self.thinking_mode == ThinkingMode.DISABLED.value:
+                arguments += ['--reasoning', 'off']
+        if (self.thinking_mode != ThinkingMode.DISABLED.value
+                and self.reasoning_effort != 'Model default'
+                and capabilities.supports('--reasoning-effort')):
             arguments += ['--reasoning-effort',
                           self.reasoning_effort.lower()]
+        # The automatically tuned options (context size, image token budget,
+        # MoE placement, speculative decoding, parallel slots, ...).
+        arguments += self.optimization_plan.arguments
+        # User supplied arguments are added last so that they can override the
+        # automatically chosen values.
         if self.additional_arguments.strip():
             arguments += shlex.split(self.additional_arguments)
         return arguments
+
+    def print_optimization_summary(self):
+        """Show which optimizations were applied and why."""
+        capabilities = self.capabilities
+        print(get_detected_environment_summary(
+            self.model_info, self.projector_info, detect_gpu_memory()))
+        if not capabilities.is_available:
+            print(f'Warning: {capabilities.get_summary()}')
+        for note in self.optimization_plan.notes:
+            print(f'Auto-tuning: {note}')
+        if not capabilities.supports('--cors-origins'):
+            print('Warning: this llama-server build does not support '
+                  '--cors-origins, so any web page could send requests to it. '
+                  'Rebuild llama.cpp from a recent commit to restrict the '
+                  'server to local use.')
 
     def read_process_output(self):
         """
@@ -245,7 +356,12 @@ class LlamaCppServer:
         self.port = (self.port_setting if self.port_setting > 0
                      else get_free_port())
         self.base_url = f'http://127.0.0.1:{self.port}'
+        # Measure the free VRAM again: the previous captioning run has
+        # released its memory by now, so the cached value would be too small.
+        reset_gpu_memory_cache()
+        self._optimization_plan = None
         arguments = self.get_server_arguments()
+        self.print_optimization_summary()
         print('Starting the llama.cpp server...')
         print(' '.join(shlex.quote(argument) for argument in arguments))
         try:
